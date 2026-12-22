@@ -2,6 +2,7 @@ import { UserError } from '@openai/agents-core';
 import { loadEnv, randomUUID } from '@openai/agents-core/_shims';
 import {
   Manifest,
+  cloneManifest,
   SandboxMountError,
   SandboxProviderError,
   SandboxUnsupportedFeatureError,
@@ -26,6 +27,7 @@ import {
   appendPtyOutput,
   assertCoreSnapshotUnsupported,
   assertRemoteSandboxSessionStateCanResume,
+  markRemoteSandboxSessionStateUnsafe,
   isRemoteSandboxSessionStateUnsafe,
   assertResumeRecreateAllowed,
   createPtyProcessEntry,
@@ -68,6 +70,10 @@ import {
 } from '../shared';
 import { closePtyWebSocket } from '../shared/pty';
 import {
+  captureSandboxStateGeneration,
+  copyValidatedMountEffectivePaths,
+  validatedMountPath,
+  assertSandboxStateGenerationUnchanged,
   configuredMountCredentialFields,
   validateMountCredentialBoundaries,
 } from '@openai/agents-core/sandbox/internal';
@@ -131,7 +137,9 @@ type BlaxelSandboxLike = {
     rm(path: string, recursive?: boolean): Promise<void>;
   };
   previews?: BlaxelPreviewApi;
-  drives?: BlaxelDriveApi;
+  drives?: BlaxelDriveApi & {
+    list?: import('@blaxel/core').SandboxInstance['drives']['list'];
+  };
   delete(): Promise<void>;
 };
 
@@ -491,10 +499,12 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
       logicalPath,
       entry,
     } of this.state.manifest.mountTargetsForMaterialization()) {
-      const mountPath = await this.resolveRemotePath(
-        entry.mountPath ?? logicalPath,
-        { forWrite: true },
-      );
+      const validated = validatedMountPath(this.state.manifest, logicalPath);
+      const mountPath =
+        validated ??
+        (await this.resolveRemotePath(entry.mountPath ?? logicalPath, {
+          forWrite: true,
+        }));
       if (isBlaxelCloudBucketMountEntry(entry)) {
         this.activeFuseMountPaths.set(
           mountPath,
@@ -505,9 +515,46 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
           ),
         );
       } else if (isBlaxelDriveMountEntry(entry)) {
+        if (!validated || !this.ownsSandbox) {
+          // A persisted alias can move, and another owner can replace a Drive
+          // at a remembered destination without replacing the sandbox.
+          const mounts = await this.sandbox.drives
+            ?.list?.()
+            .catch(() => undefined);
+          const matches = mounts?.filter(
+            (drive) =>
+              (!validated || drive.mountPath === validated) &&
+              drive.driveName === entry.driveName &&
+              (drive.drivePath ?? '/') === (entry.drivePath ?? '/') &&
+              (drive.readOnly ?? false) ===
+                (entry.driveReadOnly ?? entry.readOnly ?? false),
+          );
+          if (matches?.length !== 1 || matches[0].mountPath !== mountPath) {
+            throw new SandboxMountError(
+              'Cannot verify the retained Blaxel Drive attachment.',
+              {
+                provider: 'blaxel',
+                mountType: entry.type,
+              },
+            );
+          }
+        }
         this.activeDriveMountPaths.add(mountPath);
       }
     }
+  }
+
+  protected override archiveIo() {
+    // Named reuse allows other handles to attach storage to an owned sandbox too.
+    return { ...super.archiveIo(), sharedMounts: true };
+  }
+
+  protected override activeArchiveMountPaths(): ReadonlySet<string> {
+    // A reconnected backend can resolve a different path from the declared target.
+    return new Set([
+      ...this.activeDriveMountPaths,
+      ...this.activeFuseMountPaths.keys(),
+    ]);
   }
 
   protected override manifestMetadataSupport() {
@@ -515,8 +562,18 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
   }
 
   protected override manifestMaterializationOptions() {
+    let driveDispatched = false;
     return {
-      materializeMount: this.materializeMountEntry.bind(this),
+      onMaterializationFailure: () => {
+        // A lost response can leave even the first Drive attached without a committed entry.
+        if (driveDispatched) {
+          markRemoteSandboxSessionStateUnsafe(this.state);
+          this.state.pauseOnExit = false;
+        }
+      },
+      materializeMount: this.materializeMountEntry.bind(this, () => {
+        driveDispatched = true;
+      }),
       validateManifest: (manifest: Manifest) => {
         this.assertUnownedCloudBucketMountsAreCredentialless(manifest);
       },
@@ -560,6 +617,7 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
   }
 
   private async materializeMountEntry(
+    onDriveDispatch: () => void,
     absolutePath: string,
     entry: Mount | TypedMount,
     context: ManifestMountMaterializationContext,
@@ -588,10 +646,20 @@ export class BlaxelSandboxSession extends RemoteSandboxSessionBase<BlaxelSandbox
       return;
     }
     if (entry.mountStrategy?.type === 'blaxel_drive') {
+      const drives = this.sandbox.drives;
       const config = await mountBlaxelDrive({
         entry,
         mountPath,
-        drives: this.sandbox.drives,
+        // Observe the actual provider call after the public helper validates the entry.
+        drives: drives?.mount
+          ? {
+              mount: (...args) => {
+                onDriveDispatch();
+                return drives.mount(...args);
+              },
+              unmount: (path) => drives.unmount(path),
+            }
+          : undefined,
       });
       this.activeDriveMountPaths.add(config.mountPath);
       return;
@@ -1077,6 +1145,7 @@ export class BlaxelSandboxClient implements SandboxClient<
   async resume(
     state: BlaxelSandboxSessionState,
   ): Promise<BlaxelSandboxSession> {
+    const generation = captureSandboxStateGeneration(state);
     assertRemoteSandboxSessionStateCanResume(state);
     const SandboxInstance = await loadBlaxelSandboxClass();
     let sandbox: BlaxelSandboxLike;
@@ -1088,18 +1157,20 @@ export class BlaxelSandboxClient implements SandboxClient<
         provider: 'blaxel',
         details: { sandboxName: state.sandboxName },
       });
+      assertSandboxStateGenerationUnchanged(state, generation);
       return await this.recreateFromState(state);
     }
 
+    assertSandboxStateGenerationUnchanged(state, generation);
     if (isBlaxelSandboxNonResumable(sandbox)) {
       return await this.recreateFromState(state);
     }
 
-    if (state.ownsSandbox) {
+    // A reused name alone cannot authorize cleanup of a previous backend's mounts.
+    if (state.ownsSandbox || state.manifest.mountTargets().length > 0) {
       assertBlaxelSandboxIdentityMatchesState(sandbox, state);
     }
 
-    state.sandboxUrl = extractBlaxelSandboxUrl(sandbox);
     const session = new BlaxelSandboxSession({
       state,
       sandbox,
@@ -1108,6 +1179,8 @@ export class BlaxelSandboxClient implements SandboxClient<
       archiveLimits: this.options.archiveLimits,
     });
     await session.rehydrateActiveMountPathsFromManifest();
+    assertSandboxStateGenerationUnchanged(state, generation);
+    state.sandboxUrl = extractBlaxelSandboxUrl(sandbox);
     return session;
   }
 
@@ -1141,7 +1214,10 @@ export class BlaxelSandboxClient implements SandboxClient<
         allowExistingNamedSandbox: !state.ownsSandbox,
       },
     );
-    session.state.manifest = manifest;
+    // Restore environment references without carrying destinations from the old backend.
+    const restored = cloneManifest(manifest);
+    copyValidatedMountEffectivePaths(restored, session.state.manifest);
+    session.state.manifest = restored;
     return session;
   }
 }
@@ -1318,6 +1394,12 @@ function assertBlaxelSandboxIdentityMatchesState(
   if (identity && identity === state.sandboxIdentity) {
     return;
   }
+  if (!state.ownsSandbox) {
+    throw new SandboxMountError(
+      'Cannot resume mounts on a shared Blaxel sandbox without verifying its identity.',
+      { provider: 'blaxel' },
+    );
+  }
   throw new UserError(
     `Blaxel sandbox ${state.sandboxName} cannot be safely resumed with ownership because its identity could not be verified.`,
   );
@@ -1448,7 +1530,7 @@ function adaptBlaxelPreviewApi(
   };
 }
 
-function adaptBlaxelDriveApi(drives: unknown): BlaxelDriveApi | undefined {
+function adaptBlaxelDriveApi(drives: unknown): BlaxelSandboxLike['drives'] {
   if (!isRecord(drives)) {
     return undefined;
   }
@@ -1470,6 +1552,7 @@ function adaptBlaxelDriveApi(drives: unknown): BlaxelDriveApi | undefined {
   const sdkDrives =
     drives as unknown as import('@blaxel/core').SandboxInstance['drives'];
   return {
+    list: () => sdkDrives.list(),
     mount: async (driveName, mountPath, drivePath, readOnly) =>
       await mount.call(sdkDrives, {
         driveName,

@@ -6,6 +6,7 @@ import {
   manifestHasInContainerMounts,
   validateMountCredentialBoundaries,
   withExclusiveSandboxManifestMutation,
+  withExclusiveSandboxStateInspection,
 } from '@openai/agents-core/sandbox/internal';
 import {
   cloneManifest,
@@ -374,6 +375,7 @@ export abstract class RemoteSandboxSessionBase<
         options,
       );
     } catch (error) {
+      options.onMaterializationFailure?.();
       if (privilegedTransition && providerEffectsMayHaveStarted) {
         await this.invalidateAfterFailedPrivilegedManifestTransition();
       }
@@ -436,6 +438,7 @@ export abstract class RemoteSandboxSessionBase<
         preparedTransition,
       );
     } catch (error) {
+      options.onMaterializationFailure?.();
       if (privilegedTransition && providerEffectsMayHaveStarted) {
         await this.invalidateAfterFailedPrivilegedManifestTransition();
       }
@@ -446,24 +449,28 @@ export abstract class RemoteSandboxSessionBase<
   }
 
   async persistWorkspace(): Promise<Uint8Array> {
-    this.assertSessionUsable();
-    assertTarWorkspacePersistence(
-      this.providerName,
-      this.workspacePersistence(),
-    );
-    return await this.persistWorkspaceTar();
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      this.assertSessionUsable();
+      assertTarWorkspacePersistence(
+        this.providerName,
+        this.workspacePersistence(),
+      );
+      return await this.persistWorkspaceTar();
+    });
   }
 
   async hydrateWorkspace(
     data: WorkspaceArchiveData,
     options: WorkspaceArchiveOptions = {},
   ): Promise<void> {
-    this.assertSessionUsable();
-    assertTarWorkspacePersistence(
-      this.providerName,
-      this.workspacePersistence(),
-    );
-    await this.hydrateWorkspaceTar(data, options);
+    return await withExclusiveSandboxStateInspection(this.state, async () => {
+      this.assertSessionUsable();
+      assertTarWorkspacePersistence(
+        this.providerName,
+        this.workspacePersistence(),
+      );
+      await this.hydrateWorkspaceTar(data, options);
+    });
   }
 
   protected abstract runRemoteCommand(
@@ -652,10 +659,15 @@ export abstract class RemoteSandboxSessionBase<
     }
   }
 
+  protected activeArchiveMountPaths(): ReadonlySet<string> | undefined {
+    return undefined;
+  }
+
   protected async persistWorkspaceTar(): Promise<Uint8Array> {
     return await persistRemoteWorkspaceTar({
       providerName: this.providerName,
       manifest: this.state.manifest,
+      additionalMountPaths: this.activeArchiveMountPaths(),
       io: this.archiveIo(),
     });
   }
@@ -667,6 +679,7 @@ export abstract class RemoteSandboxSessionBase<
     await hydrateRemoteWorkspaceTar({
       providerName: this.providerName,
       manifest: this.state.manifest,
+      additionalMountPaths: this.activeArchiveMountPaths(),
       io: this.archiveIo(),
       data,
       archiveLimits:

@@ -199,6 +199,7 @@ function rebaseAbsolutePathWithinRoot(
 }
 
 export type ManifestMaterializationOptions = {
+  onMaterializationFailure?: () => void;
   materializeMount?: (
     absolutePath: string,
     entry: Mount | TypedMount,
