@@ -41,6 +41,8 @@ export async function serializeSandboxRuntimeState(args: {
   trustedManifestForAgentKey?: (agentKey: string) => Manifest | undefined;
   clientOptions?: SandboxClientOptions;
   includeOwnedSessions?: boolean;
+  unstartedSessions?: WeakSet<SandboxSessionLike>;
+  retryKeys?: ReadonlySet<string>;
   preferredCurrentAgentKey?: string;
   retainedPreservedOwnedSessionAgentKeys?: ReadonlySet<string>;
 }): Promise<SerializedSandboxState | undefined> {
@@ -53,6 +55,7 @@ export async function serializeSandboxRuntimeState(args: {
     trustedManifestForAgentKey,
     clientOptions,
     includeOwnedSessions,
+    unstartedSessions,
     preferredCurrentAgentKey,
     retainedPreservedOwnedSessionAgentKeys,
   } = args;
@@ -70,6 +73,7 @@ export async function serializeSandboxRuntimeState(args: {
     dropPreservedOwnedSessionEntries(
       sessionsByAgent,
       retainedPreservedOwnedSessionAgentKeys,
+      args.retryKeys,
     );
   }
   const plansBySession = new Map<
@@ -97,11 +101,17 @@ export async function serializeSandboxRuntimeState(args: {
     const plans = plansBySession.get(plan.session) ?? [];
     plans.push(plan);
     plansBySession.set(plan.session, plans);
-    delete sessionsByAgent[currentAgentKey];
+    if (!unstartedSessions?.has(session)) {
+      delete sessionsByAgent[currentAgentKey];
+    }
   }
 
   for (const plans of plansBySession.values()) {
     const session = plans[0]!.session;
+    const unstarted = unstartedSessions?.has(session);
+    if (unstarted && !includeOwnedSessions) {
+      continue;
+    }
     await withExclusiveProvidedSessionManifestMutation(
       session.state,
       async () =>
@@ -173,6 +183,20 @@ export async function serializeSandboxRuntimeState(args: {
               !plan.reuseLiveSession &&
               client.preservedOwnedSessionReuseRejectionRequiresFreshCreation ===
                 true;
+            // Live reuse is independent of whether this workspace is ready to save.
+            if (unstarted) {
+              const previous = sessionsByAgent[plan.currentAgentKey];
+              if (previous) {
+                sessionsByAgent[plan.currentAgentKey] = {
+                  ...previous,
+                  reuseLiveSession: plan.reuseLiveSession ? undefined : false,
+                  ...(requiresFreshCreation
+                    ? { requiresFreshCreation: true }
+                    : {}),
+                };
+              }
+              continue;
+            }
             const providerState = await serializeSessionState.call(
               client,
               session.state,
@@ -320,9 +344,20 @@ function dropLegacySessionEntries(
 function dropPreservedOwnedSessionEntries(
   sessionsByAgent: Record<string, SerializedSandboxSessionEntry>,
   retainedAgentKeys: ReadonlySet<string> | undefined,
+  retryKeys: ReadonlySet<string> | undefined,
 ): void {
   for (const [agentKey, entry] of Object.entries(sessionsByAgent)) {
     if (entry.preservedOwnedSession && !retainedAgentKeys?.has(agentKey)) {
+      if (retryKeys?.has(agentKey) && !entry.requiresFreshCreation) {
+        // Keep the last checkpoint without claiming ownership of a closed handle.
+        sessionsByAgent[agentKey] = {
+          backendId: entry.backendId,
+          currentAgentKey: entry.currentAgentKey,
+          currentAgentName: entry.currentAgentName,
+          sessionState: entry.sessionState,
+        };
+        continue;
+      }
       delete sessionsByAgent[agentKey];
     }
   }

@@ -135,7 +135,8 @@ export function rememberRejectedLivePreservedOwnedSessionHandle<
   const liveSessions =
     livePreservedOwnedSessionsByRunState.get(args.state) ?? new Set();
   const existing = [...liveSessions].find(
-    (entry) => entry.session === args.session,
+    (entry) =>
+      entry.agentKey === args.source.agentKey && entry.session === args.session,
   );
   if (existing) {
     existing.reuseRejected = true;
