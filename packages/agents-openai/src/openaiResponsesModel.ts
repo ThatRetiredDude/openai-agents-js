@@ -23,6 +23,11 @@ import type {
   SerializedOutputType,
 } from '@openai/agents-core';
 import OpenAI from 'openai';
+import {
+  CompletedOutput,
+  configurePersistentRequest,
+  turnDecision,
+} from './persistentReasoning';
 import type { WebSearchTool as WebSearchToolProviderData } from './types/providerData';
 import logger from './logger';
 import { OPENAI_RESPONSES_RAW_MODEL_EVENT_SOURCE } from './rawModelEvents';
@@ -104,6 +109,7 @@ type ResponsesCreateRequestSDKHeaders = ReturnType<
 >;
 
 type BuiltResponsesCreateRequest = {
+  onDispatch?: () => void;
   requestData: Record<string, any>;
   sdkRequestHeaders: ResponsesCreateRequestSDKHeaders;
   signal: AbortSignal | undefined;
@@ -1498,9 +1504,22 @@ async function* withAttachedResponseRequestId(
  */
 export class OpenAIResponsesModel implements Model {
   /**
+   * Stage a fresh 24-hour renewal with state.addInput([OpenAIResponsesModel.persistentReasoningUpdate()]) after a deadline checkpoint.
+   * Configure the same native deadline on every worker. Renewal does not reset maxTurns.
+   */
+  static persistentReasoningUpdate(): protocol.ProviderItem {
+    return {
+      type: 'configuration_update',
+      reasoning: { experimental: { persistent: { deadline: '24h' } } },
+    };
+  }
+
+  /**
    * Responses prompts can select the model when no explicit override is supplied.
    */
   readonly supportsPromptModelSelection = true;
+  /** @internal */
+  readonly persistentReasoningMode: 'native' | 'unsupported' = 'native';
 
   protected readonly _client: OpenAI;
   protected readonly _model: string;
@@ -1666,6 +1685,7 @@ export class OpenAIResponsesModel implements Model {
     ) {
       requestOptions.maxRetries = 0;
     }
+    builtRequest.onDispatch?.();
     const responsePromise = this._client.responses.create(
       builtRequest.requestData,
       requestOptions,
@@ -1812,6 +1832,12 @@ export class OpenAIResponsesModel implements Model {
       );
     }
 
+    configurePersistentRequest(
+      request,
+      requestData,
+      transportOverrides.extraBody,
+      include,
+    );
     const outgoingTools = Array.isArray(requestData.tools)
       ? requestData.tools
       : [];
@@ -1889,6 +1915,9 @@ export class OpenAIResponsesModel implements Model {
       sdkRequestHeaders,
       signal: request.signal,
       transportExtraHeaders: transportOverrides.extraHeaders,
+      onDispatch: (
+        request as ModelRequest & { _internal?: { onDispatch?: () => void } }
+      )._internal?.onDispatch,
       transportExtraQuery: transportOverrides.extraQuery,
     };
 
@@ -1935,8 +1964,14 @@ export class OpenAIResponsesModel implements Model {
             : undefined;
         const preservedUsage =
           rawUsage !== undefined ? this._getResponseUsage(response) : undefined;
-        const terminalType =
-          this._getUnsuccessfulResponseTerminalType(response);
+        const normalized = new CompletedOutput().resolve(response, request);
+        const terminalType = !normalized
+          ? (this._getUnsuccessfulResponseTerminalType(response) ??
+            'response.failed')
+          : normalized.status === 'incomplete' &&
+              request.modelSettings.reasoning?.experimental?.persistent
+            ? undefined
+            : this._getUnsuccessfulResponseTerminalType(response);
 
         if (request.tracing) {
           if (
@@ -1969,6 +2004,7 @@ export class OpenAIResponsesModel implements Model {
 
     const responseForSDKOutput = this._getResponseForSDKOutput(response);
     const output: ModelResponse = {
+      ...turnDecision(response, request),
       usage: preservedUsage ?? this._getResponseUsage(response),
       output: this._convertResponseOutputItems(
         responseForSDKOutput.output as Array<Record<string, any>>,
@@ -2014,12 +2050,14 @@ export class OpenAIResponsesModel implements Model {
       );
 
       let finalResponse: OpenAI.Responses.Response | undefined;
+      const completed = new CompletedOutput();
       const outputItemsByIndex = new Map<
         number,
         { item: Record<string, any>; previewCallId?: string }
       >();
       for await (const event of response) {
         const eventType = (event as { type?: string }).type;
+        completed.add(event);
         const shouldEmitRawModelEvent = this._shouldEmitRawModelEvent(
           event as unknown as Record<string, any>,
         );
@@ -2061,12 +2099,20 @@ export class OpenAIResponsesModel implements Model {
             event as OpenAI.Responses.ResponseStreamEvent & {
               response?: OpenAI.Responses.Response;
             };
-          const terminalResponse = terminalEvent.response;
+          const normalized =
+            terminalEvent.response &&
+            completed.resolve(terminalEvent.response, request, eventType);
+          const terminalResponse = normalized ?? terminalEvent.response;
           const unsuccessfulTerminalType =
-            this._getUnsuccessfulResponseTerminalType(
-              terminalResponse,
-              eventType,
-            );
+            terminalResponse && !normalized
+              ? eventType
+              : normalized?.status === 'incomplete' &&
+                  request.modelSettings.reasoning?.experimental?.persistent
+                ? undefined
+                : this._getUnsuccessfulResponseTerminalType(
+                    terminalResponse,
+                    eventType,
+                  );
           if (
             span &&
             terminalResponse &&
@@ -2117,8 +2163,9 @@ export class OpenAIResponsesModel implements Model {
             yield {
               type: 'response_done',
               response: {
+                ...turnDecision(terminalResponse, request),
                 id: id,
-                requestId: getOpenAIResponseRequestId(terminalResponse),
+                requestId: getOpenAIResponseRequestId(terminalEvent.response!),
                 output: this._convertResponseOutputItems(
                   responseForSDKOutput.output as Array<Record<string, any>>,
                 ),
@@ -2319,11 +2366,13 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
     let receivedResponseEvent = false;
     try {
       let finalResponse: OpenAI.Responses.Response | undefined;
+      const completed = new CompletedOutput();
       for await (const event of this.#iterWebSocketResponseEvents(
         builtRequest,
         endpointMetadata,
       )) {
         receivedResponseEvent = true;
+        completed.add(event);
         const eventType = (event as { type?: string }).type;
         if (isTerminalResponsesStreamEventType(eventType)) {
           const terminalResponse = (
@@ -2340,7 +2389,15 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
               request,
             );
           }
-          finalResponse = terminalResponse;
+          finalResponse =
+            terminalResponse &&
+            completed.resolve(terminalResponse, request, eventType);
+          if (terminalResponse && !finalResponse)
+            throw createUnsuccessfulResponseError(
+              eventType!,
+              request,
+              this._getResponseUsage(terminalResponse),
+            );
         }
       }
 
@@ -2407,7 +2464,10 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
       const sendSerializedFrame = async () => {
         try {
           try {
-            await activeConnection.send(serializedFrame);
+            await activeConnection.send(
+              serializedFrame,
+              builtRequest.onDispatch,
+            );
           } catch (error) {
             if (!isWebSocketNotOpenError(error)) {
               throw error;
@@ -2421,7 +2481,10 @@ export class OpenAIResponsesWSModel extends OpenAIResponsesModel {
                 requestTimeoutDeadline,
               ),
             );
-            await activeConnection.send(serializedFrame);
+            await activeConnection.send(
+              serializedFrame,
+              builtRequest.onDispatch,
+            );
           }
         } catch (error) {
           if (isWebSocketNotOpenError(error)) {

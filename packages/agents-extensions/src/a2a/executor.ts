@@ -382,6 +382,8 @@ export class A2AExecutor<
         });
       signal.throwIfAborted();
       if (publication.failed) throw new Error('A2A publication failed.');
+      if (result.checkpointReason)
+        throw new Error('A2A cannot resume a model checkpoint.');
       if (result.interruptions.length) {
         if (!approvals) throw new Error('Approval required.');
         await approvals.save(request, result.state);

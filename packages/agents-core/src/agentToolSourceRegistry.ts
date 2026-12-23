@@ -19,6 +19,7 @@ const agentToolSourceRegistry = new WeakMap<
 
 type ChildState = RunState<any, any>;
 type AgentToolHandoffConfig = {
+  checkDeadline: () => void;
   checksHandoffs: () => boolean;
   resumeContext: (
     context: RunContext<any>,
@@ -37,7 +38,7 @@ type AgentToolHandoffConfig = {
 // toolNamespace clones the tool but retains its invocation closure.
 const agentToolHandoffConfig = new WeakMap<
   FunctionTool<any, any, any>['invoke'],
-  AgentToolHandoffConfig
+  AgentToolHandoffConfig & { source: Agent<any, any> }
 >();
 
 export function registerAgentToolSourceAgent(
@@ -46,7 +47,7 @@ export function registerAgentToolSourceAgent(
   config: AgentToolHandoffConfig,
 ): void {
   agentToolSourceRegistry.set(tool, agent);
-  agentToolHandoffConfig.set(tool.invoke, config);
+  agentToolHandoffConfig.set(tool.invoke, { ...config, source: agent });
 }
 
 // Only the bound invocation can consume the state whose enabled tools we checked.

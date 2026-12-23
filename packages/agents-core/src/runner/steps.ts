@@ -17,6 +17,7 @@ export const nextStepSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('next_step_run_again'),
+    checkpointReason: z.string().min(1).optional(),
   }),
   z.object({
     type: z.literal('next_step_interruption'),

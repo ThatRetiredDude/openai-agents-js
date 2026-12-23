@@ -1,4 +1,9 @@
 import {
+  nestedRunners,
+  ChildCheckpointError,
+  requestsDeadline,
+} from './runner/providerRecords';
+import {
   checkCancellation,
   cooperativeSignal,
 } from './runner/cooperativeCancellation';
@@ -997,6 +1002,7 @@ export class Agent<
           runConfig,
         );
         const runner = new Runner(nestedRunConfig);
+        nestedRunners.add(runner);
         setRunnerParentUsageRecorder(runner, getToolUsageRecorder(details));
         setRunnerInvocationSpanParent(
           runner,
@@ -1101,6 +1107,8 @@ export class Agent<
             TContext,
             TAgent
           >;
+          if (completedResult.checkpointReason)
+            throw new ChildCheckpointError();
           if (completedResult.state instanceof RunState) {
             completedResult.state._agentToolInvocation = agentToolInvocation;
           }
@@ -1192,6 +1200,13 @@ export class Agent<
       },
     };
     registerAgentToolSourceAgent(agentTool, this, {
+      checkDeadline: () => {
+        if (
+          requestsDeadline(this.modelSettings) ||
+          requestsDeadline(runConfig?.modelSettings ?? {})
+        )
+          throw new ChildCheckpointError();
+      },
       checksHandoffs: () =>
         (runOptions?.runHandoffInputGuardrails ??
           runConfig?.runHandoffInputGuardrails) === true,

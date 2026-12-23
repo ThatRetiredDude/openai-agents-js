@@ -1,4 +1,17 @@
 import {
+  sessionApi,
+  nestedRunners,
+  validateProviderScope,
+  bindWorkerSession,
+  checkToolWorker,
+  recordDecision,
+  checkCheckpointInput,
+  prepareDispatch,
+  validateModelDecision,
+  ChildCheckpointError,
+  requestsDeadline,
+} from './runner/providerRecords';
+import {
   bindCooperativeRun,
   checkCancellation,
   cooperativeSignal,
@@ -9,6 +22,7 @@ import { Agent, AgentOutputType } from './agent';
 import { RunAgentUpdatedStreamEvent } from './events';
 import {
   AgentsError,
+  SystemError,
   ModelBehaviorError,
   ModelTimeoutError,
   UserError,
@@ -99,7 +113,8 @@ import {
   getSessionCompactionState,
   getMixedTurnSessionWrite,
   hasPendingStreamInput,
-  bindSessionCompactionState,
+  bindRunSessionState,
+  bindCheckpointSession,
   prepareSessionCompactionExchange,
   type SessionCompactionState,
   captureSessionHistoryTransactionInputItems,
@@ -782,6 +797,24 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
   ): Promise<
     RunResult<TContext, TAgent> | StreamedRunResult<TContext, TAgent>
   > {
+    const resume = input instanceof RunState ? input : undefined;
+    const conversation =
+      !!(options.conversationId ?? resume?._conversationId) ||
+      (options.session as { [sessionApi]?: string } | undefined)?.[
+        sessionApi
+      ] === 'conversations';
+    if (input instanceof RunState) {
+      for (const response of input._modelResponses)
+        validateModelDecision(response);
+      checkToolWorker(this, input, conversation);
+    } else {
+      validateProviderScope(
+        this,
+        mergeModelSettings(this.config.modelSettings, agent.modelSettings),
+        input,
+        conversation,
+      );
+    }
     const cooperative = !options.stream && options.cooperativeCancellation;
     if (cooperative) options.signal?.throwIfAborted();
     const runHandoffInputGuardrails =
@@ -943,6 +976,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           !serverManagesConversation &&
           resumedState._sessionApprovalContinuation) ||
         resumedStateRequiresInputCompaction ||
+        resumedState.checkpointReason !== undefined ||
         resumedState._currentStep?.type === 'next_step_interruption')
         ? acquireResumedSessionWriteOperation(resumedState)
         : undefined;
@@ -1395,7 +1429,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       startAgentToolComputers(this, state);
       if (options.runHandoffInputGuardrails)
         state._requiresHandoffInputGuardrails = true;
-      bindSessionCompactionState(state, sessionCompaction);
+      bindRunSessionState(state, sessionCompaction);
+      bindWorkerSession(state, options.session);
       if (Array.isArray(input)) bindGuardrailReplay(state, input);
       this.#validateModelTimeoutForAgent(state._currentAgent);
       if (isResumedState) {
@@ -1542,6 +1577,16 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         overrideOptions?: SessionPersistenceOptions,
       ) => {
         if (this.#shouldDeferInterruptedSessionItems(result.state)) {
+          if (state.checkpointReason && !serverManagesConversation) {
+            await saveStreamInputToSession(
+              options.session,
+              getSessionInputForPersistence?.(),
+              state._context,
+              sessionCompaction,
+              state,
+            );
+            markSessionHistoryTransactionInputPersisted(state);
+          }
           return;
         }
         const hasUnpersistedItems =
@@ -1782,6 +1827,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 this.#validateModelTimeoutForAgent(handoffAgent);
               },
             });
+            if (state.checkpointReason) {
+              state._currentTurnInProgress = false;
+              return completeResult(new RunResult<TContext, TAgent>(state));
+            }
           }
 
           if (state._currentStep.type === 'next_step_interruption') {
@@ -2030,15 +2079,17 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               guardrailTracker,
               serverConversationTracker,
               sessionInputUpdate,
-            );
-            captureSessionHistoryTransactionInputItems(
-              options.session,
-              state,
-              getSessionInputForPersistence?.(),
+              getSessionInputForPersistence,
             );
 
             await guardrailTracker.throwIfError();
 
+            if (state.checkpointReason)
+              await checkCheckpointInput(
+                state,
+                pendingInputSourceItems,
+                guardrailTracker,
+              );
             const requiresPendingInputAdmissionCheckpoint =
               pendingInputItems.length > 0 ||
               (!serverConversationTracker && hasUnpersistedRunInput(state));
@@ -2108,7 +2159,9 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               ),
               signal: options.signal,
             };
-            turnPendingModelRequest = undefined;
+            prepareDispatch(preparedCall.model, modelRequest, state, () => {
+              turnPendingModelRequest = undefined;
+            });
             let serverInputMarked = false;
             const markServerInputAccepted = (responseAvailable = true) => {
               if (serverInputMarked || !serverConversationTracker) {
@@ -2163,8 +2216,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 canRetry: guardrailTracker.canRetry,
                 ...(serverConversationTracker
                   ? {
-                      onPossiblyAcceptedRequestFailure: () =>
-                        markServerInputAccepted(false),
+                      onPossiblyAcceptedRequestFailure: () => {
+                        if (!turnPendingModelRequest)
+                          markServerInputAccepted(false);
+                      },
                     }
                   : {}),
               },
@@ -2194,13 +2249,19 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             if (serverConversationTracker) {
               markServerInputAccepted();
             }
+            state._context.usage.add(state._lastTurnResponse.usage);
+            recordUsage(state._lastTurnResponse.usage);
+            state._lastTurnResponse = recordDecision(
+              this,
+              state,
+              modelRequest,
+              state._lastTurnResponse,
+            );
             completeCompactionExchange(
               state._lastTurnResponse.output,
               state._lastTurnResponse.responseId,
             );
             state._modelResponses.push(state._lastTurnResponse);
-            state._context.usage.add(state._lastTurnResponse.usage);
-            recordUsage(state._lastTurnResponse.usage);
             state._noActiveAgentRun = false;
 
             // After each turn record the items echoed by the server so future requests only
@@ -2377,6 +2438,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               return completeResult(new RunResult<TContext, TAgent>(state));
             case 'next_step_run_again':
               state._currentTurnInProgress = false;
+              if (currentStep.checkpointReason)
+                return completeResult(new RunResult<TContext, TAgent>(state));
               logger.debug('Running next loop');
               break;
             default:
@@ -2428,6 +2491,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
         finishRunnerSpan(currentTurnSpan);
         setRunStateTurnSpanParent(state, undefined);
         const preserveSandboxSessions =
+          !!state.checkpointReason ||
           state._currentStep?.type === 'next_step_interruption';
         try {
           try {
@@ -2473,6 +2537,17 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 error,
                 this.config.traceIncludeSensitiveData,
               );
+              if (
+                state._isCheckpointWrite &&
+                (state._pendingSessionWrite || hasPendingStreamInput(state))
+              ) {
+                const failure = new SystemError(
+                  'Unable to persist model checkpoint.',
+                  state,
+                );
+                Object.defineProperty(failure, 'cause', { value: error });
+                await Promise.reject(failure);
+              }
               await Promise.reject(error);
             }
           }
@@ -2893,6 +2968,12 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               addStepToRunResult(result, turnResult);
             },
           });
+          if (result.state.checkpointReason) {
+            result.state._currentTurnInProgress = false;
+            if (!serverManagesConversation)
+              await saveStreamResultWithCompactionOwnership();
+            return;
+          }
         }
 
         if (result.state._currentStep.type === 'next_step_interruption') {
@@ -3117,16 +3198,18 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             guardrailTracker,
             serverConversationTracker,
             sessionInputUpdate,
+            getStreamInputForPersistence,
             recordInputFailure,
-          );
-          captureSessionHistoryTransactionInputItems(
-            options.session,
-            result.state,
-            getStreamInputForPersistence?.(),
           );
 
           await guardrailTracker.throwIfError();
 
+          if (result.state.checkpointReason)
+            await checkCheckpointInput(
+              result.state,
+              pendingInputSourceItems,
+              guardrailTracker,
+            );
           // Once a logical turn is established, do not start another model
           // request if cancellation arrives during asynchronous preparation.
           if ((sentInputToModel || isResumedState) && result.cancelled) {
@@ -3324,9 +3407,16 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
 
           // Publish the turn only after the complete request is constructed,
           // immediately before the model request starts.
-          turnPendingModelRequest = undefined;
-          result.currentTurn = result.state._currentTurn;
-          sentInputToModel = true;
+          prepareDispatch(
+            preparedCall.model,
+            modelRequest,
+            result.state,
+            () => {
+              turnPendingModelRequest = undefined;
+              result.currentTurn = result.state._currentTurn;
+              sentInputToModel = true;
+            },
+          );
           const completeCompactionExchange = prepareSessionCompactionExchange(
             options.session,
             result.state,
@@ -3348,8 +3438,10 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                 },
                 ...(serverConversationTracker
                   ? {
-                      onPossiblyAcceptedRequestFailure: () =>
-                        markServerInputAccepted(false),
+                      onPossiblyAcceptedRequestFailure: () => {
+                        if (!turnPendingModelRequest)
+                          markServerInputAccepted(false);
+                      },
                     }
                   : {}),
               },
@@ -3379,6 +3471,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                     : {}),
                   response: {
                     id: event.response.id,
+                    endTurn: event.response.endTurn,
+                    checkpointReason: event.response.checkpointReason,
                     requestId: event.response.requestId,
                     usage: event.response.usage,
                     output: event.response.output,
@@ -3392,6 +3486,12 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
                   usage: new Usage(parsed.response.usage),
                   output: parsed.response.output,
                   responseId: parsed.response.id,
+                  ...(parsed.response.endTurn !== undefined && {
+                    endTurn: parsed.response.endTurn,
+                  }),
+                  ...(parsed.response.checkpointReason && {
+                    checkpointReason: parsed.response.checkpointReason,
+                  }),
                   requestId: parsed.response.requestId,
                   ...(parsed.response.providerData !== undefined
                     ? { providerData: parsed.response.providerData }
@@ -3414,7 +3514,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             }
           } catch (error) {
             if (isAbortError(error)) {
-              if (sentInputToModel) {
+              if (
+                rollbackUnstartedTurn(result.state, turnPendingModelRequest)
+              ) {
+                turnPendingModelRequest = undefined;
+              } else if (sentInputToModel) {
                 markServerInputAccepted();
               }
               await awaitInputGuardrails();
@@ -3462,6 +3566,12 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             throw error;
           }
 
+          finalResponse = recordDecision(
+            this,
+            result.state,
+            modelRequest,
+            finalResponse,
+          );
           result.state._lastTurnResponse = finalResponse;
           completeCompactionExchange(
             finalResponse.output,
@@ -3628,6 +3738,11 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
             break;
           case 'next_step_run_again':
             result.state._currentTurnInProgress = false;
+            if (currentStep.checkpointReason) {
+              if (!serverManagesConversation)
+                await saveStreamResultWithCompactionOwnership();
+              return;
+            }
             logger.debug('Running next loop');
             break;
           default:
@@ -3702,7 +3817,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       }
       const preserveSandboxSessions =
         canResumeStreamInput(result.state) &&
-        (result.state._currentStep?.type === 'next_step_interruption' ||
+        (!!result.state.checkpointReason ||
+          result.state._currentStep?.type === 'next_step_interruption' ||
           (result.cancelled &&
             result.state._currentStep?.type !== 'next_step_final_output' &&
             !runFailure));
@@ -3809,7 +3925,8 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       startAgentToolComputers(this, state);
       if (options.runHandoffInputGuardrails)
         state._requiresHandoffInputGuardrails = true;
-      bindSessionCompactionState(state, sessionCompaction);
+      bindRunSessionState(state, sessionCompaction);
+      bindWorkerSession(state, options.session);
       if (Array.isArray(input)) bindGuardrailReplay(state, input);
       this.#validateModelTimeoutForAgent(state._currentAgent);
       if (isResumedState) {
@@ -3941,9 +4058,13 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     const agentModelSettings = executionAgent.hasExplicitModelSettings()
       ? executionAgent.modelSettings
       : undefined;
-    validateModelTimeoutMs(
-      mergeModelSettings(this.config.modelSettings, agentModelSettings),
+    const settings = mergeModelSettings(
+      this.config.modelSettings,
+      agentModelSettings,
     );
+    if (nestedRunners.has(this) && requestsDeadline(settings))
+      throw new ChildCheckpointError();
+    validateModelTimeoutMs(settings);
   }
 
   /**
@@ -3966,6 +4087,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       sourceItems: (AgentInputItem | undefined)[],
       filteredItems?: AgentInputItem[],
     ) => void,
+    getSessionInputForPersistence?: () => AgentInputItem[] | undefined,
     onHandoffInputError?: (error: unknown) => void,
   ): Promise<PreparedModelCall<TContext>> {
     const { model, explicitlyModelSet, resolvedModelName } =
@@ -4014,6 +4136,13 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
       toolNameCollisionPolicy: options.toolNameCollisionPolicy ?? 'warn',
     };
 
+    if (
+      modelSettings.reasoning?.experimental?.persistent &&
+      (modelSettings.reasoning.effort != null ||
+        modelSettings.providerData?.reasoning_effort != null) &&
+      !modelRequestInternal.reasoningEffortImplicit
+    )
+      throw new UserError('Omit reasoning.effort for persistent reasoning.');
     modelSettings = adjustModelSettingsForLegacyModel(
       explicitlyModelSet,
       agentModelSettings ?? implicitModelSettings ?? {},
@@ -4080,6 +4209,34 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
     // is intentional when a filter removes everything.
     sessionInputUpdate?.(sourceItems, persistedItems);
 
+    validateProviderScope(
+      this,
+      modelSettings,
+      modelInput.input,
+      !!(serverConversationTracker?.conversationId ?? options.conversationId) ||
+        (options.session as { [sessionApi]?: string } | undefined)?.[
+          sessionApi
+        ] === 'conversations',
+      state._modelResponses.some(
+        (r) => r.checkpointReason === 'reasoning_deadline_exceeded',
+      ),
+      model,
+    );
+    const sessionInput = getSessionInputForPersistence?.();
+    // Custom models can explicitly pause without a native deadline.
+    if (
+      options.session &&
+      !serverConversationTracker &&
+      (!('persistentReasoningMode' in model) ||
+        modelSettings.reasoning?.experimental?.persistent)
+    ) {
+      await bindCheckpointSession(state, options.session, sessionInput);
+    }
+    captureSessionHistoryTransactionInputItems(
+      options.session,
+      state,
+      sessionInput,
+    );
     const previousResponseId =
       serverConversationTracker?.previousResponseId ??
       options.previousResponseId;

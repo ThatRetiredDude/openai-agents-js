@@ -43,6 +43,8 @@ export type ModelSettingsReasoningEffort =
  * Configuration options for [reasoning models](https://platform.openai.com/docs/guides/reasoning).
  */
 export type ModelSettingsReasoning = {
+  /** Opt in on every Responses worker. Omit effort and truncation. */
+  experimental?: { persistent: { deadline: '24h' } };
   /**
    * Controls which reasoning items are rendered back to the model on later turns.
    */
@@ -619,6 +621,8 @@ export type ModelRequest = {
    * @internal
    */
   _internal?: {
+    /** Marks the native dispatch boundary for deadline renewals. */
+    onDispatch?: () => void;
     runnerManagedRetry?: boolean;
     guardedHandoff?: boolean;
     // Undefined when the merged settings supplied no effort before legacy cleanup.
@@ -651,6 +655,12 @@ export type ModelRetryAdviceRequest = {
 };
 
 export type ModelResponse = {
+  /** @internal Last explicit effort update visible in the filtered request. */
+  _updatedEffort?: string;
+  /** Set false to continue after progress, even when the response has text. */
+  endTurn?: boolean;
+  /** An adapter-validated pause before the next request. Never set for pending actions. */
+  checkpointReason?: string;
   /**
    * The usage information for response.
    */

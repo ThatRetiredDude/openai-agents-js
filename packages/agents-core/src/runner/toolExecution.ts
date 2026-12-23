@@ -1,3 +1,4 @@
+import { checkToolWorker, ChildCheckpointError } from './providerRecords';
 import {
   nativeActionName,
   startResumedNativeAction,
@@ -24,6 +25,7 @@ import {
   type AgentToolRun,
 } from '../agentToolRunResults';
 import {
+  getAgentToolHandoffConfig,
   preparedAgentToolResumes,
   preparedAgentToolState,
 } from '../agentToolSourceRegistry';
@@ -174,6 +176,7 @@ type FunctionToolCallDeps<TContext = UnknownContext> = {
   agentToolParentRunConfig?: Partial<RunConfig>;
   signal?: AbortSignal;
   reserveFailure?: (error: unknown) => void;
+  checkWorker: (run: ToolRunFunction<TContext>) => void;
   onInvalidOutputFailure?: (failure: InvalidToolOutputFailure) => void;
 };
 
@@ -360,6 +363,10 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
   agentToolParentRunConfig?: Partial<RunConfig>,
   signal?: AbortSignal,
   onFatalFailure?: () => void,
+  onResumeFailure?: (
+    error: unknown,
+    deferred?: ToolRunFunction<TContext>,
+  ) => void,
 ): Promise<FunctionToolResult<TContext>[]> {
   const startedInvalidInputFailures: InvalidToolInputFailure[] = [];
   const startedInvalidOutputFailures: InvalidToolOutputFailure[] = [];
@@ -374,7 +381,18 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
       trackInvalidOutputFailure(failure);
     }
   };
+  let workerFailure: { error: unknown } | undefined;
   const deps: FunctionToolCallDeps<TContext> = {
+    checkWorker(run) {
+      if (workerFailure) throw workerFailure.error;
+      try {
+        checkToolWorker(runner, state);
+        getAgentToolHandoffConfig(run.tool)?.checkDeadline();
+      } catch (error) {
+        workerFailure = { error };
+        throw error;
+      }
+    },
     agent,
     runner,
     state,
@@ -558,11 +576,45 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
     executionSignal = signal,
     reserveFailure?: (error: unknown) => void,
   ) => {
-    const result = await executePreparedToolRun(
-      toolRun,
-      executionSignal,
-      reserveFailure,
-    );
+    let result: FunctionToolResult<TContext>;
+    try {
+      result = await executePreparedToolRun(
+        toolRun,
+        executionSignal,
+        reserveFailure,
+      );
+    } catch (error) {
+      // Drain started siblings and retain unstarted approvals for a corrected worker.
+      if (!onResumeFailure) throw error;
+      if (workerFailure && workerFailure.error === error) {
+        onResumeFailure(error, toolRun);
+        return undefined;
+      }
+      if (
+        !ChildCheckpointError.is(error) ||
+        !getAgentToolHandoffConfig(toolRun.tool)
+      )
+        throw error;
+      // A dispatched child may already have acted. Settle this invocation
+      // without exposing its partial output or authorizing another attempt.
+      workerFailure ??= { error };
+      onResumeFailure(error);
+      const output =
+        'The agent tool failed because it returned an unsupported checkpoint.';
+      result = {
+        type: 'function_output',
+        tool: toolRun.tool,
+        output,
+        runItem: new RunToolCallOutputItem(
+          {
+            ...getToolCallOutputItem(toolRun.toolCall, output),
+            status: 'incomplete',
+          },
+          agent,
+          output,
+        ),
+      };
+    }
     if (
       result.type !== 'function_approval' &&
       (result.type !== 'function_output' || !result.interruptions?.length)
@@ -585,7 +637,7 @@ export async function executeFunctionToolCalls<TContext = UnknownContext>(
       signal,
       onFatalFailure,
     );
-    return results;
+    return results.filter((result) => result !== undefined);
   } catch (e: unknown) {
     // A failed batch cannot publish newly collected interruptions. Keep only
     // records owned by an existing interruption or a surviving nested run.
@@ -660,17 +712,17 @@ function shouldRunPreApprovalInputGuardrails<TContext>(
   );
 }
 
-async function executeToolRunsWithConcurrency<TContext, TToolRun>(
+async function executeToolRunsWithConcurrency<TResult, TToolRun>(
   toolRuns: TToolRun[],
   maxConcurrency: number | undefined,
   executeToolRun: (
     toolRun: TToolRun,
     signal?: AbortSignal,
     reserveFailure?: (error: unknown) => void,
-  ) => Promise<FunctionToolResult<TContext>>,
+  ) => Promise<TResult>,
   parentSignal?: AbortSignal,
   onFatalFailure?: () => void,
-): Promise<FunctionToolResult<TContext>[]> {
+): Promise<TResult[]> {
   if (
     maxConcurrency === undefined ||
     maxConcurrency >= toolRuns.length ||
@@ -687,7 +739,7 @@ async function executeToolRunsWithConcurrency<TContext, TToolRun>(
     );
   }
 
-  const results: FunctionToolResult<TContext>[] = [];
+  const results: TResult[] = [];
   let nextIndex = 0;
 
   const worker = async (signal?: AbortSignal, reserveFailure?: () => void) => {
@@ -1038,6 +1090,7 @@ async function handlePreparedFunctionApproval<TContext>(
   forceApproval: boolean,
   invalidInputFailure?: InvalidToolInputFailure,
 ): Promise<'approved' | FunctionToolResult<TContext>> {
+  deps.checkWorker(toolRun);
   if (!hasDynamicFunctionToolApprovalPolicy(toolRun.tool)) {
     return handleFunctionApproval(
       deps,
@@ -1510,6 +1563,7 @@ async function runApprovedFunctionTool<TContext>(
         );
         invocationPending = true;
         signal?.throwIfAborted();
+        deps.checkWorker(toolRun);
         const staging =
           state._currentStep && deferredInputTools.get(state._currentStep);
         if (staging) staging.active++;
@@ -1984,6 +2038,7 @@ async function resolveToolApproval(options: {
   runContext: RunContext;
   toolName: string;
   approvalItem: RunToolApprovalItem;
+  checkWorker?: () => void;
   needsApproval: () => Promise<boolean>;
   onApproval?:
     | ((
@@ -2003,6 +2058,7 @@ async function resolveToolApproval(options: {
     isCancelled,
   } = options;
 
+  options.checkWorker?.();
   const existingApproval = runContext._resolveToolInvocationApproval(
     approvalItem.agent,
     toolName,
@@ -2029,12 +2085,14 @@ async function resolveToolApproval(options: {
   if (isCancelled?.()) {
     return 'cancelled';
   }
+  options.checkWorker?.();
   if (!approvalRequired) {
     return 'approved';
   }
 
   if (onApproval) {
     const decision = await onApproval(runContext, approvalItem);
+    options.checkWorker?.();
     if (isCancelled?.()) {
       return 'cancelled';
     }
@@ -2075,6 +2133,7 @@ async function handleToolApprovalDecision(options: {
   runContext: RunContext;
   toolName: string;
   approvalItem: RunToolApprovalItem;
+  checkWorker?: () => void;
   needsApproval: () => Promise<boolean>;
   onApproval?:
     | ((
@@ -2099,6 +2158,7 @@ async function handleToolApprovalDecision(options: {
   } = options;
 
   const approvalState = await resolveToolApproval({
+    checkWorker: options.checkWorker,
     runContext,
     toolName,
     approvalItem,
@@ -2257,6 +2317,7 @@ export async function executeShellActions(
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
   validateResume?: (starting?: ToolRunShell | ToolRunApplyPatch) => void,
+  checkWorker?: () => void,
 ): Promise<RunItem[]> {
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
@@ -2284,6 +2345,7 @@ export async function executeShellActions(
     const approvalName = nativeActionName(action);
     const approvalItem = new RunToolApprovalItem(toolCall, agent, approvalName);
     const approvalDecision = await handleToolApprovalDecision({
+      checkWorker,
       runContext,
       toolName: approvalName,
       approvalItem,
@@ -2332,6 +2394,7 @@ export async function executeShellActions(
           span.spanData.input = JSON.stringify(toolCall.action);
         }
 
+        checkWorker?.();
         const start = () =>
           startLocalAction(
             runner,
@@ -2350,6 +2413,7 @@ export async function executeShellActions(
           return buildCancellationItem();
         }
 
+        checkWorker?.();
         let shellOutputs: ShellResult['output'] | undefined;
         const providerMeta: Record<string, unknown> = {};
         let maxOutputLength: number | undefined;
@@ -2436,6 +2500,7 @@ export async function executeApplyPatchOperations(
   toolErrorFormatter?: ToolErrorFormatter,
   signal?: AbortSignal,
   validateResume?: (starting?: ToolRunShell | ToolRunApplyPatch) => void,
+  checkWorker?: () => void,
 ): Promise<RunItem[]> {
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
@@ -2458,6 +2523,7 @@ export async function executeApplyPatchOperations(
     const approvalName = nativeActionName(action);
     const approvalItem = new RunToolApprovalItem(toolCall, agent, approvalName);
     const approvalDecision = await handleToolApprovalDecision({
+      checkWorker,
       runContext,
       toolName: approvalName,
       approvalItem,
@@ -2509,6 +2575,7 @@ export async function executeApplyPatchOperations(
         const extractor = validateResume
           ? applyPatchTool.customDataExtractor
           : undefined;
+        checkWorker?.();
         const start = () =>
           startLocalAction(
             runner,
@@ -2527,6 +2594,7 @@ export async function executeApplyPatchOperations(
           return buildCancellationItem();
         }
 
+        checkWorker?.();
         let status: 'completed' | 'failed' = 'completed';
         let output = '';
 
@@ -2650,6 +2718,10 @@ export async function executeComputerActions(
   signal?: AbortSignal,
   onFatalFailure?: (error?: unknown) => void,
 ): Promise<RunItem[]> {
+  const checkWorker = () => {
+    if ('_currentAgent' in state)
+      checkToolWorker(runner, state as RunState<any, any>);
+  };
   const runContext = state._context;
   const _logger = customLogger ?? logger;
   const results: RunItem[] = [];
@@ -2705,6 +2777,7 @@ export async function executeComputerActions(
     const needsApprovalCandidate = (definition as { needsApproval?: unknown })
       .needsApproval;
     const approvalDecision = await handleToolApprovalDecision({
+      checkWorker,
       runContext,
       toolName: definition.name,
       approvalItem,
@@ -2795,6 +2868,7 @@ export async function executeComputerActions(
 
         // Hooks: on_tool_start (global + agent)
         emitToolStart(runner, runContext, agent, computerTool, toolCall);
+        checkWorker();
 
         let cancellationFinalizationAttempted = false;
         const buildStartedCancellationItem = () => {
@@ -2870,6 +2944,7 @@ export async function executeComputerActions(
 
         // Restored approvals can run before model preparation. A setup failure
         // must leave the action pending instead of producing an empty screenshot.
+        checkWorker();
         let computer: Computer;
         try {
           computer = await resolveComputer({ tool: definition, state });
@@ -2893,6 +2968,7 @@ export async function executeComputerActions(
         }
         if (signal?.aborted) return buildStartedCancellationItem();
 
+        checkWorker();
         let output: string;
         try {
           const actionResult = await _runComputerActionAndScreenshot(
