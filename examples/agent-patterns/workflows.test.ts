@@ -8,6 +8,7 @@ import {
 } from '@openai/agents/testing';
 import { DemoServices, runBooking } from './background-booking';
 import { main as runWeather } from './forcing-tool-use';
+import { main as runLiveInput } from './live-input';
 import { generateOutline } from './llm-as-a-judge';
 import { ask, main as runCitations } from './runnable-citations';
 
@@ -367,4 +368,13 @@ it('rejects a tool argument error before any booking executes', async () => {
   );
   expect(services.events.size).toBe(0);
   expect(services.jobs).toHaveLength(0);
+});
+
+it('prints only the last of two answers without a live model', async () => {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  await runLiveInput();
+  expect(log.mock.calls).toEqual([
+    ['Answers: 2'],
+    ['Book club starts at 6 PM in Room 2.'],
+  ]);
 });

@@ -24,6 +24,7 @@ type PendingInputPreparation = {
 export function selectPendingInputForAdmission(
   pendingItems: RunInputItem[],
   preparation: PendingInputPreparation,
+  outstanding?: ReadonlyMap<string, string>,
 ): RunInputItem[] {
   if (pendingItems.length === 0) {
     return [];
@@ -61,6 +62,33 @@ export function selectPendingInputForAdmission(
           ? [sourceItem]
           : [],
     );
+    // A partial copy cannot distinguish equal staged and live messages.
+    if (
+      outstanding?.size &&
+      reconstructedMatches.length &&
+      reconstructedMatches.length < candidates.length
+    ) {
+      const unmatched = candidates.filter(
+        (item) =>
+          !preparation.sourceItems.some(
+            (source, index) =>
+              source === item &&
+              preparation.sourceMatchKinds[index] === 'identity',
+          ),
+      );
+      const fromQueue = unmatched.filter((item) =>
+        outstanding.has(pendingByRawItem.get(item)?.inputId ?? ''),
+      ).length;
+      if (
+        fromQueue &&
+        fromQueue < unmatched.length &&
+        reconstructedMatches.length < unmatched.length
+      ) {
+        throw new UserError(
+          'Ambiguous live input copy. Preserve the original item in callModelInputFilter.',
+        );
+      }
+    }
     const hasPendingCandidate = candidates.some((candidate) =>
       pendingByRawItem.has(candidate),
     );

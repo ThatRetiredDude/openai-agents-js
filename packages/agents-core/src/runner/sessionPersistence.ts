@@ -76,6 +76,8 @@ export type PreparedInputWithSessionResult = {
 };
 
 export type SessionPersistenceOptions = {
+  /** @internal Recover an unconfirmed live admission with the original state. */
+  liveAdmission?: { beforeWrite: () => void; onUncertain?: () => void };
   runCompaction?: boolean;
   compactionMode?: OpenAIResponsesCompactionArgs['compactionMode'];
   outputBlocked?: boolean;
@@ -801,7 +803,9 @@ async function reconcileStreamInput(
   const storedItems = await getSessionItems(
     session,
     state._context,
-    pending.operation === 'append' ? SESSION_LIMIT_UNSET : FULL_HISTORY_LIMIT,
+    pending.operation === 'append' && !pending.admittedRange
+      ? SESSION_LIMIT_UNSET
+      : FULL_HISTORY_LIMIT,
   );
   const currentItems = comparableStoredItems(session, storedItems);
   if (
@@ -858,6 +862,8 @@ async function reconcileStreamInput(
       );
     }
   }
+  if (pending.admittedRange)
+    commitSessionPersistenceState({ state, ...pending.admittedRange });
   markSessionHistoryTransactionInputPersisted(state);
   pendingStreamInputs.delete(state);
 }
@@ -1377,6 +1383,7 @@ async function persistSessionRunItemPlan(options: {
   await persistRunItemsToSession({
     session,
     state,
+    liveAdmission: persistenceOptions.liveAdmission,
     newRunItems: persistencePlan.runItemsToPersist,
     runItemsToReplace: persistencePlan.runItemsToReplace,
     processedRunItemCount: persistencePlan.processedRunItemCount,
@@ -2093,93 +2100,141 @@ export async function saveStreamInputToSession(
   const sanitizedInput = normalizeItemsForSessionPersistence(sessionInputItems);
   const compactedInput = trimToLatestCompaction(sanitizedInput);
   assertPersistableCompactionBoundary(compactedInput);
-  if (compactedInput[0]?.type === 'compaction') {
-    // Recovery needs the identity and history from before a destructive clear.
-    let sessionId = '';
-    if (state) {
-      try {
-        sessionId = await session.getSessionId();
-      } catch {
-        // A successful replacement does not require recovery evidence.
-      }
-    }
-    let pending: PendingStreamInput | null = null;
-    try {
-      const previousItems = await getSessionItems(
+  if (compactedInput[0]?.type !== 'compaction') {
+    checkCancellation(runContext);
+    if (!state) {
+      await addSessionItems(
         session,
+        sanitizedInput,
         runContext,
-        FULL_HISTORY_LIMIT,
+        compactionState,
       );
-      // Immediate rollback can verify a partial add even without a Session ID.
-      let inputSnapshot: AgentInputItem[] = [];
-      try {
-        inputSnapshot = structuredClone(compactedInput);
-        if (sessionId) {
-          pending = {
-            sessionId,
-            operation: session.replaceHistoryWithCompaction
-              ? 'replaceWithCompaction'
-              : 'replace',
-            items: inputSnapshot,
-            beforeItems: comparableStoredItems(session, previousItems),
-            comparableItems: comparableStoredItems(session, compactedInput),
-          };
-        }
-      } catch {
-        // Without a comparable snapshot, a failed replacement cannot be retried.
+      return;
+    }
+  }
+  await writeSessionInput(
+    session,
+    compactedInput,
+    state,
+    runContext,
+    compactionState,
+  );
+}
+
+// Stream cleanup and live admission both need to know whether a rejected
+// write committed. Capture evidence before calling a possibly mutating Session.
+async function writeSessionInput(
+  session: Session,
+  input: AgentInputItem[],
+  state: RunState<any, any> | undefined,
+  runContext?: RunContext<any>,
+  compactionState?: SessionCompactionState,
+  admission?: SessionPersistenceOptions['liveAdmission'],
+  admittedRange?: PendingStreamInput['admittedRange'],
+) {
+  const replace = input[0]?.type === 'compaction';
+  // A default window can hide an append ending in the same text.
+  const limit = replace || admission ? FULL_HISTORY_LIMIT : SESSION_LIMIT_UNSET;
+  let sessionId = '';
+  let pending: PendingStreamInput | null = null;
+  if (state) {
+    try {
+      sessionId = await session.getSessionId();
+    } catch {
+      // A successful write does not require recovery evidence.
+    }
+  }
+  let previousItems: AgentInputItem[] | undefined;
+  let items: AgentInputItem[] = [];
+  if (replace) {
+    try {
+      previousItems = await getSessionItems(session, runContext, limit);
+    } catch (error) {
+      // Without the original history we cannot safely clear the Session.
+      if (state && !admission) pendingStreamInputs.set(state, null);
+      throw error;
+    }
+    try {
+      items = structuredClone(input);
+      if (sessionId) {
+        pending = {
+          sessionId,
+          admittedRange,
+          items,
+          operation: session.replaceHistoryWithCompaction
+            ? 'replaceWithCompaction'
+            : 'replace',
+          beforeItems: comparableStoredItems(session, previousItems),
+          comparableItems: comparableStoredItems(session, input),
+        };
       }
+    } catch {
+      // Rollback can still compare a snapshot without a Session ID.
+    }
+  } else {
+    let evidence: ReturnType<typeof sessionAppendEvidence> | undefined;
+    try {
+      checkCancellation(runContext);
+      if (sessionId) {
+        evidence = sessionAppendEvidence(
+          session,
+          await getSessionItems(session, runContext, limit),
+          input,
+        );
+      }
+    } catch {
+      // A successful append does not require a comparable baseline.
+    }
+    items = structuredClone(input);
+    if (evidence) {
+      pending = {
+        sessionId,
+        admittedRange,
+        items,
+        operation: 'append',
+        beforeItems: evidence.beforeItems,
+        comparableItems: evidence.comparableAppendItems,
+      };
+    }
+  }
+
+  // Cancellation before dispatch leaves recovery with the current owner.
+  admission?.beforeWrite();
+  try {
+    if (previousItems) {
       await replaceSessionItemsWithRecovery(
         session,
         previousItems,
-        compactedInput,
+        input,
         runContext,
-        inputSnapshot,
+        items,
       );
-    } catch (error) {
-      if (state) pendingStreamInputs.set(state, pending);
-      throw error;
+    } else {
+      if (!admission) checkCancellation(runContext);
+      await addSessionItems(session, input, runContext, compactionState);
     }
-    return;
-  }
-  checkCancellation(runContext);
-  if (!state) {
-    await addSessionItems(session, sanitizedInput, runContext, compactionState);
-    return;
-  }
-  // A rejected addItems may already have committed. Capture the history before
-  // the attempt, without making a successful write depend on an extra read.
-  let sessionId = '';
-  let evidence: ReturnType<typeof sessionAppendEvidence> | undefined;
-  try {
-    sessionId = await session.getSessionId();
-    checkCancellation(runContext);
-    evidence = sessionAppendEvidence(
-      session,
-      await getSessionItems(session, runContext),
-      sanitizedInput,
-    );
-  } catch {
-    // Without a baseline a rejected write cannot be retried safely.
-  }
-  const items = structuredClone(sanitizedInput);
-  try {
-    checkCancellation(runContext);
-    await addSessionItems(session, sanitizedInput, runContext, compactionState);
   } catch (error) {
-    // Cancellation can still arrive during cleanup. Reconcile the append only
-    // if the caller resumes this state, regardless of when the stream stops.
-    pendingStreamInputs.set(
-      state,
-      sessionId && evidence
-        ? {
-            sessionId,
-            items,
-            operation: 'append',
-            beforeItems: evidence.beforeItems,
-            comparableItems: evidence.comparableAppendItems,
-          }
-        : null,
-    );
+    if (state) pendingStreamInputs.set(state, pending);
+    // A fresh non-streaming caller may only have the queue. Requeue only
+    // when a read of the same Session proves nothing changed.
+    if (admission?.onUncertain) {
+      let unchanged = false;
+      try {
+        unchanged =
+          !!pending &&
+          pending.sessionId === (await session.getSessionId()) &&
+          sessionItemArraysMatch(
+            comparableStoredItems(
+              session,
+              await getSessionItems(session, runContext, limit),
+            ),
+            pending.beforeItems,
+          );
+      } catch {
+        // Preserve the original storage failure.
+      }
+      if (!unchanged) admission.onUncertain();
+    }
     throw error;
   }
 }
@@ -2585,6 +2640,7 @@ function prepareCompactionApprovalsForStorage(
 }
 
 async function persistRunItemsToSession(options: {
+  liveAdmission?: SessionPersistenceOptions['liveAdmission'];
   session?: Session;
   state: RunState<any, any>;
   newRunItems: RunItem[];
@@ -2800,37 +2856,43 @@ async function persistRunItemsToSession(options: {
     return;
   }
   assertPersistableCompactionBoundary(compactedItems);
-  if (compactedItems[0]?.type === 'compaction') {
-    checkCancellation(state._context);
-    const previousItems = await getSessionItems(session, state._context);
-    await replaceSessionItemsWithRecovery(
+  const replace = compactedItems[0]?.type === 'compaction';
+  if (!replace && resumedSessionWritePreparation) {
+    await appendPreparedResumedSessionWrite({
       session,
-      previousItems,
-      prepareCompactionApprovalsForStorage(
-        session,
-        state,
-        compactedItems,
-        newRunItems,
-      ),
-      state._context,
-    );
+      state,
+      preparation: resumedSessionWritePreparation,
+    });
   } else {
-    if (resumedSessionWritePreparation) {
-      await appendPreparedResumedSessionWrite({
+    checkCancellation(state._context);
+    const input = prepareCompactionApprovalsForStorage(
+      session,
+      state,
+      replace ? compactedItems : sanitizedItems,
+      newRunItems,
+    );
+    if (options.liveAdmission) {
+      await writeSessionInput(
         session,
+        input,
         state,
-        preparation: resumedSessionWritePreparation,
-      });
+        state._context,
+        getSessionCompactionState(session, state),
+        options.liveAdmission,
+        { persistedItemCount, deferredRunItemIndexes },
+      );
+    } else if (replace) {
+      const previousItems = await getSessionItems(session, state._context);
+      await replaceSessionItemsWithRecovery(
+        session,
+        previousItems,
+        input,
+        state._context,
+      );
     } else {
-      checkCancellation(state._context);
       await addSessionItems(
         session,
-        prepareCompactionApprovalsForStorage(
-          session,
-          state,
-          sanitizedItems,
-          newRunItems,
-        ),
+        input,
         state._context,
         getSessionCompactionState(session, state),
       );

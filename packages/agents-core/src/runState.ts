@@ -442,9 +442,14 @@ export function getPendingSessionWriteAppendItems(
   return normalizeItemsForSessionPersistence([...inputPrefix, ...ownedItems]);
 }
 
-// Only the original live state can authorize recovery of an input-only write.
+// Only the original live state can authorize recovery of an input write.
 // A null entry blocks unsafe retries without retaining unverifiable input.
 export type PendingStreamInput = {
+  // A live admission can save generated items along with the original input.
+  admittedRange?: {
+    persistedItemCount: number;
+    deferredRunItemIndexes: readonly number[];
+  };
   sessionId: string;
   items: AgentInputItem[];
   operation: 'append' | 'replace' | 'replaceWithCompaction';
