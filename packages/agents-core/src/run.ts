@@ -2100,6 +2100,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
               options.signal?.throwIfAborted();
             }
             const admittedPendingInput = selectPendingInputForAdmission(
+              state,
               processedPendingInputItems,
               preparedCall,
             );
@@ -3219,6 +3220,7 @@ export class Runner extends RunHooks<any, AgentOutputType<unknown>> {
           }
 
           const admittedPendingInput = selectPendingInputForAdmission(
+            result.state,
             processedPendingInputItems,
             preparedCall,
           );

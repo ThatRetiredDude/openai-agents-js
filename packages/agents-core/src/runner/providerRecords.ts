@@ -55,6 +55,15 @@ export function skipsAutomaticCompaction(input: AgentInputItem) {
   );
 }
 
+export function isDeadlineRenewal(input: AgentInputItem): boolean {
+  const item = wireItem(input);
+  return (
+    item?.type === 'configuration_update' &&
+    item.reasoning?.experimental?.persistent?.deadline === '24h' &&
+    item.reasoning.effort == null
+  );
+}
+
 export function isTimingInput(input: AgentInputItem): boolean {
   const item = wireItem(input);
   return (

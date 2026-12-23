@@ -252,18 +252,69 @@ it.each([false, true])(
     ).toBe(false);
   },
 );
+it.each([false, true])(
+  'requires a fresh filtered renewal without consuming the last turn, stream=%s',
+  async (stream) => {
+    const { agent, requests } = fixture([{ ...pause, output: [] }, done]);
+    const update = OpenAIResponsesModel.persistentReasoningUpdate();
+    const session = new MemorySession();
+    const { state } = await run(agent, [update], { maxTurns: 2, session });
+    const resume = async (drop: boolean) => {
+      const runner = new Runner({
+        callModelInputFilter: ({ modelData }) => ({
+          ...modelData,
+          input: drop ? modelData.input.slice(0, -1) : modelData.input,
+        }),
+      });
+      const result = stream
+        ? await runner.run(agent, state, { stream: true, session })
+        : await runner.run(agent, state, { session });
+      if ('completed' in result) await result.completed;
+      return result.finalOutput;
+    };
+
+    await expect(resume(false)).rejects.toThrow('renewal');
+    state.addInput([update]);
+    await expect(resume(true)).rejects.toThrow('renewal');
+    expect(state.checkpointReason).toBe(expiry);
+    expect(state.hasRemainingTurns).toBe(true);
+    expect(state.pendingInput).toEqual([update]);
+    expect(await session.getItems()).toEqual([update]);
+    expect(requests).toHaveLength(1);
+    expect(await resume(false)).toBe('Done');
+    expect(requests).toHaveLength(2);
+    expect(requests[1].input).toEqual([update, update]);
+  },
+);
 it('fails before dispatch on conflicts and keeps the pause retriable', async () => {
   const { agent, requests } = fixture([pause, done]);
   await expect(run(agent, 'Go', { conversationId: 'conv' })).rejects.toThrow(
     'Conversations',
   );
   const { state } = await run(agent, 'Go', { maxTurns: 2 });
+  state.addInput([OpenAIResponsesModel.persistentReasoningUpdate()]);
   agent.modelSettings.providerData = { extraBody: { tools: [] } };
   await expect(run(agent, state)).rejects.toThrow('Conflicting');
   expect(state.hasRemainingTurns).toBe(true);
   expect(state.checkpointReason).toBe(expiry);
   delete agent.modelSettings.providerData;
-  expect((await run(agent, state)).finalOutput).toBe('Done');
+  const restored = await RunState.fromString(agent, state.toString());
+  await expect(
+    run(agent, restored, {
+      callModelInputFilter: ({ modelData }) => ({
+        ...modelData,
+        input: modelData.input.filter(
+          (item) => item.type !== 'configuration_update',
+        ),
+      }),
+    }),
+  ).rejects.toThrow('renewal');
+  expect((await run(agent, restored)).finalOutput).toBe('Done');
+  expect(
+    requests[1].input.filter(
+      (item: any) => item.type === 'configuration_update',
+    ),
+  ).toHaveLength(1);
   expect(requests).toHaveLength(2);
 });
 
