@@ -1,5 +1,37 @@
 # @openai/agents-extensions
 
+## 0.25.1
+
+### Patch Changes
+
+- 767704a: test(sandbox): Cover resuming an existing Daytona sandbox without reapplying a saved local file (openai/openai-agents-python#6874).
+- 583cc16: fix(deps): bump ws from 8.23.2 to 8.23.3
+- d068ac2: fix(extensions): preserve surrogate pairs when splitting transformed AI SDK output (#3095)
+- 5ff1273: fix(ai-sdk): allow direct `getResponse()` calls without an active trace when tracing is disabled (#3099)
+- 7b77677: fix(sandbox): clear setuid and setgid on regular files during remote TAR restores (openai/openai-agents-python#6690, openai/openai-agents-python#6731)
+- 0479c7d: fix(extensions): preserve empty and whitespace-only text in A2A task artifacts (#3135)
+- Updated dependencies [fbf4a5c]
+- Updated dependencies [c751043]
+- Updated dependencies [1461aab]
+- Updated dependencies [e464c38]
+- Updated dependencies [8a02f70]
+- Updated dependencies [441e7e5]
+- Updated dependencies [8f58b19]
+- Updated dependencies [f8bcc2d]
+- Updated dependencies [d89d268]
+- Updated dependencies [5b2b8cb]
+- Updated dependencies [803f99f]
+- Updated dependencies [7f24b17]
+- Updated dependencies [9150021]
+- Updated dependencies [95ed28f]
+- Updated dependencies [039041f]
+- Updated dependencies [efde39f]
+- Updated dependencies [7c3cc63]
+- Updated dependencies [8ec19a2]
+- Updated dependencies [8c4487f]
+- Updated dependencies [56a1f49]
+  - @openai/agents-core@0.25.1
+
 ## 0.25.0
 
 ### Patch Changes

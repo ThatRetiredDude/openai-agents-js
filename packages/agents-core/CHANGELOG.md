@@ -1,5 +1,30 @@
 # @openai/agents-core
 
+## 0.25.1
+
+### Patch Changes
+
+- fbf4a5c: fix(core): reduce memory use when `applyDiff` edits files with many unchanged lines
+- c751043: fix(agents-core): Prevent saving RunState while a failed streamed input write still needs reconciliation with the same Session (#3054, openai/openai-agents-python#6894).
+- 1461aab: fix(core): Keep all items from the handoff turn in newItems when a run resumes after tool approval (openai/openai-agents-python#6883).
+- e464c38: fix(agents-core): Reconcile failed streamed compaction input replacements on live resume and block unsafe RunState saves (#3054, #3082).
+- 8a02f70: feat(core): add `Runner` option `inputGuardrailInputFormat` to pass strings as user message arrays to initial input guardrails (openai/openai-agents-python#6951)
+- 441e7e5: fix(deps): bump tar from 8.1.1 to 8.1.2
+- 8f58b19: fix(sandbox): skip non-UTF-8 SKILL.md files during lazy local skill discovery (openai/openai-agents-python#7000)
+- f8bcc2d: fix(core): Recover new approvals after a resumed Session append fails without repeating tool calls (openai/openai-agents-python#6976). Checkpoints with a new approval continuation or unpublished approvals require a RunState 1.29 reader.
+- d89d268: fix(tracing): Record input and output guardrail decisions under function tool spans (openai/openai-agents-python#6880).
+- 5b2b8cb: fix(core): allow RunState.addInput before function tool approval when a handoff takes precedence over tool finalization
+- 803f99f: fix(core): allow tools to append deferred input and avoid replaying completed calls on resume (openai/openai-agents-python#6752)
+- 7f24b17: fix(core): preserve replaced lines' original line endings in mixed LF and CRLF files with `applyDiff` (openai/openai-agents-python#6889).
+- 9150021: perf(core): Index tool calls and outputs by agent and call ID to speed up RunState checkpoints and tool completion tracking (#3065, #3069).
+- 95ed28f: fix: update tar to 8.1.4 for Docker sandbox archives.
+- 039041f: fix: update tar to 8.1.3 for PAX record parsing fixes.
+- efde39f: fix(core): preserve nested approval decisions for namespaced agent tools across RunState restoration (#3075)
+- 7c3cc63: fix: keep local PTY output flowing and preserve input order during large writes
+- 8ec19a2: test(core): cover stream cancellation during computer disposal (openai/openai-agents-python#6923)
+- 8c4487f: fix(sandbox): show effective mount paths in manifest descriptions and agent instructions
+- 56a1f49: fix(deps): update tar to 8.1.5
+
 ## 0.25.0
 
 ### Minor Changes

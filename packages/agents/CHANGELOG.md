@@ -1,5 +1,44 @@
 # @openai/agents
 
+## 0.25.1
+
+### Patch Changes
+
+- Updated dependencies [fbf4a5c]
+- Updated dependencies [c751043]
+- Updated dependencies [1461aab]
+- Updated dependencies [e464c38]
+- Updated dependencies [8a02f70]
+- Updated dependencies [441e7e5]
+- Updated dependencies [583cc16]
+- Updated dependencies [4675696]
+- Updated dependencies [8f58b19]
+- Updated dependencies [f8bcc2d]
+- Updated dependencies [0977e4c]
+- Updated dependencies [d89d268]
+- Updated dependencies [5b2b8cb]
+- Updated dependencies [803f99f]
+- Updated dependencies [5e1ac42]
+- Updated dependencies [7f24b17]
+- Updated dependencies [0913649]
+- Updated dependencies [2707442]
+- Updated dependencies [db3be77]
+- Updated dependencies [9150021]
+- Updated dependencies [95ed28f]
+- Updated dependencies [039041f]
+- Updated dependencies [efde39f]
+- Updated dependencies [7c3cc63]
+- Updated dependencies [8ec19a2]
+- Updated dependencies [da09e3c]
+- Updated dependencies [8c4487f]
+- Updated dependencies [a734003]
+- Updated dependencies [56a1f49]
+- Updated dependencies [cb4735f]
+- Updated dependencies [61d9844]
+  - @openai/agents-core@0.25.1
+  - @openai/agents-openai@0.25.1
+  - @openai/agents-realtime@0.25.1
+
 ## 0.25.0
 
 ### Patch Changes

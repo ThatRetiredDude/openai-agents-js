@@ -1,5 +1,35 @@
 # @openai/agents-realtime
 
+## 0.25.1
+
+### Patch Changes
+
+- 583cc16: fix(deps): bump ws from 8.23.2 to 8.23.3
+- 4675696: test(realtime): cover disconnects during an approved tool's input guardrail (openai/openai-agents-python#6868)
+- 2707442: fix(realtime): Preserve edits to messages made before their creation is acknowledged (#3096).
+- da09e3c: fix(realtime): preserve tool choice across agent updates when previewing session settings during connection setup (#3097).
+- Updated dependencies [fbf4a5c]
+- Updated dependencies [c751043]
+- Updated dependencies [1461aab]
+- Updated dependencies [e464c38]
+- Updated dependencies [8a02f70]
+- Updated dependencies [441e7e5]
+- Updated dependencies [8f58b19]
+- Updated dependencies [f8bcc2d]
+- Updated dependencies [d89d268]
+- Updated dependencies [5b2b8cb]
+- Updated dependencies [803f99f]
+- Updated dependencies [7f24b17]
+- Updated dependencies [9150021]
+- Updated dependencies [95ed28f]
+- Updated dependencies [039041f]
+- Updated dependencies [efde39f]
+- Updated dependencies [7c3cc63]
+- Updated dependencies [8ec19a2]
+- Updated dependencies [8c4487f]
+- Updated dependencies [56a1f49]
+  - @openai/agents-core@0.25.1
+
 ## 0.25.0
 
 ### Patch Changes
